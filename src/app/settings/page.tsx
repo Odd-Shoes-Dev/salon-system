@@ -992,6 +992,7 @@ export default function SettingsPage() {
                     disabled={!canEdit}
                     className="input w-full"
                   />
+                  <p className="text-xs text-gray-400 mt-1">00:00 means midnight / end of day.</p>
                 </div>
               </div>
             </div>
