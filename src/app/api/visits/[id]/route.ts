@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { sql } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { resolveInflowAccount, labelForAccountType } from '@/lib/accounts';
@@ -18,7 +19,8 @@ export async function GET(
     const { id } = await params;
 
     const [visit] = await sql`
-      SELECT v.*, json_build_object('id', c.id, 'name', c.name, 'phone', c.phone) AS client
+      SELECT v.*, json_build_object('id', c.id, 'name', c.name, 'phone', c.phone,
+        'loyalty_points', c.loyalty_points) AS client
       FROM visits v
       JOIN clients c ON c.id = v.client_id
       WHERE v.id = ${id} AND v.salon_id = ${user.salon_id} AND v.is_active = true`;
@@ -109,7 +111,7 @@ export async function PUT(
     }
 
     // ── Mode 2: Full same-day edit ───────────────────────────
-    const { services, addons = [], payment_method, account_id, worker_ids: rawWorkerIds = [], checkout_discount: rawDiscount, amount_paid: rawAmountPaid, transaction_date } = body;
+    const { services, addons = [], payment_method, account_id, worker_ids: rawWorkerIds = [], checkout_discount: rawDiscount, amount_paid: rawAmountPaid, transaction_date, points_redeemed: rawPointsRedeemed } = body;
     if (!services || !Array.isArray(services) || services.length === 0) {
       return NextResponse.json({ error: 'Services are required' }, { status: 400 });
     }
@@ -137,11 +139,7 @@ export async function PUT(
       return NextResponse.json({ error: 'Sales can only be edited on the same day they were recorded' }, { status: 403 });
     }
 
-    // ── Reverse old client effects ──
     const oldPoints = Number(visit.points_earned || 0);
-    const oldTotal = Number(visit.total_amount || 0);
-    const clientPoints = Number(visit.client_points || 0);
-    const clientSpent = Number(visit.client_spent || 0);
 
     // ── Calculate new totals ──
     interface SvcDetail { id: string; name: string; price: number; originalPrice: number; discountAmount: number; isDiscounted: boolean; quantity: number; workerIds: string[]; }
@@ -170,15 +168,56 @@ export async function PUT(
       addonDetails.push({ addon_id: addon.id, name: addon.name, price, quantity: qty, serviceIndex: item.service_index });
     }
 
-    const [salon] = await sql`SELECT loyalty_points_per_ugx FROM salons WHERE id = ${user.salon_id}`;
+    const [salon] = await sql`
+      SELECT loyalty_points_per_ugx, loyalty_threshold,
+             loyalty_redemption_points, loyalty_redemption_value_ugx
+      FROM salons WHERE id = ${user.salon_id}
+    `;
     const loyaltyRate = salon?.loyalty_points_per_ugx || 10;
-    const newPoints = svcDetails.reduce((sum, s) => {
-      if (s.isDiscounted) return sum;
-      return sum + Math.floor((s.price * s.quantity / 1000) * loyaltyRate);
-    }, 0);
+    const oldPointsRedeemed = Number(visit.points_redeemed || 0);
+    const redeemPoints = rawPointsRedeemed === undefined ? oldPointsRedeemed : Number(rawPointsRedeemed);
+    if (!Number.isInteger(redeemPoints) || redeemPoints < 0) {
+      return NextResponse.json({ error: 'Points to redeem must be a non-negative whole number' }, { status: 400 });
+    }
+    if (redeemPoints > 0) {
+      const pointsPerConversion = Number(salon?.loyalty_redemption_points || 0);
+      const conversionValueUgx = Number(salon?.loyalty_redemption_value_ugx || 0);
+      const minimumPoints = Number(salon?.loyalty_threshold || 1000);
+      const preservingExistingRedemption = redeemPoints === oldPointsRedeemed;
+      if ((pointsPerConversion <= 0 || conversionValueUgx <= 0) && !preservingExistingRedemption) {
+        return NextResponse.json({ error: 'Point redemption has not been configured for this salon' }, { status: 400 });
+      }
+      if (!preservingExistingRedemption && redeemPoints < minimumPoints) {
+        return NextResponse.json({ error: `At least ${minimumPoints} points are required to redeem` }, { status: 400 });
+      }
+      const availableBeforeSalePoints = Math.max(
+        0,
+        Number(visit.client_points || 0) - Number(visit.points_earned || 0),
+      ) + oldPointsRedeemed;
+      if (redeemPoints > availableBeforeSalePoints) {
+        return NextResponse.json({ error: 'Not enough points available for this updated sale' }, { status: 409 });
+      }
+    }
 
     const checkoutDiscount = Math.max(0, Number(rawDiscount) || 0);
-    const amountDue = Math.max(0, newTotal - checkoutDiscount);
+    const couponAmount = Math.min(
+      Number(visit.coupon_amount || 0),
+      Math.max(0, newTotal - checkoutDiscount),
+    );
+    const pointsDiscount = redeemPoints > 0
+      ? salon?.loyalty_redemption_points && salon?.loyalty_redemption_value_ugx
+        ? Math.floor((redeemPoints * Number(salon.loyalty_redemption_value_ugx)) /
+            Number(salon.loyalty_redemption_points))
+        : Number(visit.points_discount || 0)
+      : 0;
+    if (redeemPoints > 0 && pointsDiscount <= 0) {
+      return NextResponse.json({ error: 'Those points do not convert to a UGX discount; redeem more points' }, { status: 400 });
+    }
+    const amountBeforePoints = Math.max(0, newTotal - checkoutDiscount - couponAmount);
+    if (pointsDiscount > amountBeforePoints) {
+      return NextResponse.json({ error: 'Points cannot discount more than the remaining sale balance' }, { status: 400 });
+    }
+    const amountDue = Math.max(0, amountBeforePoints - pointsDiscount);
     const amountPaid = rawAmountPaid !== undefined && rawAmountPaid !== null
       ? Math.max(0, Math.min(Number(rawAmountPaid), amountDue))
       : amountDue;
@@ -188,48 +227,123 @@ export async function PUT(
     const workerIds: string[] = Array.isArray(rawWorkerIds) ? rawWorkerIds : [];
     const primaryWorkerId = workerIds[0] || null;
 
-    // ── Delete old line items ──
-    await sql`DELETE FROM visit_addons WHERE visit_id = ${id}`;
-    await sql`DELETE FROM visit_services WHERE visit_id = ${id}`;
-    await sql`DELETE FROM visit_workers WHERE visit_id = ${id}`;
-
-    // ── Insert new line items ──
-    const visitServiceIds: string[] = [];
-    for (const s of svcDetails) {
-      const [vs] = await sql`
-        INSERT INTO visit_services (visit_id, service_id, quantity, price, unit_price, original_price, discount_amount, discounted_by, worker_ids)
-        VALUES (${id}, ${s.id}, ${s.quantity}, ${s.price}, ${s.price}, ${s.originalPrice}, ${s.discountAmount}, ${s.isDiscounted ? user.id : null}, ${s.workerIds})
-        RETURNING id`;
-      visitServiceIds.push(vs.id);
-    }
-
-    for (const a of addonDetails) {
-      const vsId = a.serviceIndex !== undefined && visitServiceIds[a.serviceIndex] ? visitServiceIds[a.serviceIndex] : null;
-      await sql`INSERT INTO visit_addons (visit_id, addon_id, salon_id, quantity, price_at_time, visit_service_id) VALUES (${id}, ${a.addon_id}, ${user.salon_id}, ${a.quantity}, ${a.price}, ${vsId})`;
-    }
-
-    for (const wid of workerIds) {
-      await sql`INSERT INTO visit_workers (visit_id, worker_id, salon_id) VALUES (${id}, ${wid}, ${user.salon_id}) ON CONFLICT DO NOTHING`;
-    }
-
-    // ── Update visit record ──
     const newCreatedAt = transaction_date ? `${transaction_date}T${new Date(visit.created_at).toISOString().split('T')[1]}` : null;
-    await sql`
-      UPDATE visits
-      SET total_amount = ${newTotal}, payment_method = ${effectivePaymentMethod}, points_earned = ${newPoints},
-          worker_id = ${primaryWorkerId}, checkout_discount = ${checkoutDiscount},
-          amount_paid = ${amountPaid}, balance_due = ${balanceDue}, payment_status = ${paymentStatus},
-          created_at = COALESCE(${newCreatedAt}::timestamptz, created_at),
-          edited_at = NOW(), edited_by = ${user.id}, updated_at = NOW()
-      WHERE id = ${id} AND salon_id = ${user.salon_id}`;
+    const oldAmountDue = Math.max(
+      0,
+      Number(visit.total_amount || 0) - Number(visit.checkout_discount || 0) -
+        Number(visit.coupon_amount || 0) - Number(visit.points_discount || 0),
+    );
+    const editTimestamp = new Date().toISOString();
+    const visitServiceIds = svcDetails.map(() => randomUUID());
+    const hasAnyDiscount = checkoutDiscount > 0 || couponAmount > 0 ||
+      redeemPoints > 0 || svcDetails.some(s => s.isDiscounted);
+    const newPoints = hasAnyDiscount ? 0 : svcDetails.reduce((sum, s) =>
+      sum + Math.floor((s.price * s.quantity / 1000) * loyaltyRate), 0);
 
-    // ── Update client totals (reverse old, apply new) ──
-    const adjustedPoints = Math.max(0, clientPoints - oldPoints + newPoints);
-    const adjustedSpent = Math.max(0, clientSpent - oldTotal + newTotal);
-    await sql`
-      UPDATE clients
-      SET loyalty_points = ${adjustedPoints}, total_spent = ${adjustedSpent}, updated_at = NOW()
-      WHERE id = ${visit.client_id} AND salon_id = ${user.salon_id}`;
+    const transactionQueries = [sql`
+      WITH visit_current AS (
+        SELECT id FROM visits
+        WHERE id = ${id} AND salon_id = ${user.salon_id} AND is_active = true
+          AND points_redeemed = ${oldPointsRedeemed} AND points_earned = ${oldPoints}
+          AND total_amount = ${Number(visit.total_amount || 0)}
+          AND checkout_discount = ${Number(visit.checkout_discount || 0)}
+          AND coupon_amount = ${Number(visit.coupon_amount || 0)}
+          AND points_discount = ${Number(visit.points_discount || 0)}
+        FOR UPDATE
+      ),
+      client_update AS (
+        UPDATE clients
+        SET loyalty_points = GREATEST(0, COALESCE(loyalty_points, 0) - ${oldPoints})
+              + ${oldPointsRedeemed} - ${redeemPoints} + ${newPoints},
+            total_spent = GREATEST(0, COALESCE(total_spent, 0) - ${oldAmountDue} + ${amountDue}),
+            updated_at = NOW()
+        WHERE id = ${visit.client_id} AND salon_id = ${user.salon_id}
+          AND GREATEST(0, COALESCE(loyalty_points, 0) - ${oldPoints})
+                + ${oldPointsRedeemed} >= ${redeemPoints}
+          AND EXISTS (SELECT 1 FROM visit_current)
+        RETURNING loyalty_points
+      ),
+      visit_update AS (
+        UPDATE visits
+        SET total_amount = ${newTotal},
+            payment_method = ${effectivePaymentMethod},
+            points_earned = ${newPoints},
+            points_redeemed = ${redeemPoints},
+            points_discount = ${pointsDiscount},
+            worker_id = ${primaryWorkerId},
+            checkout_discount = ${checkoutDiscount},
+            coupon_amount = ${couponAmount},
+            amount_paid = ${amountPaid},
+            balance_due = ${balanceDue},
+            payment_status = ${paymentStatus},
+            created_at = COALESCE(${newCreatedAt}::timestamptz, created_at),
+            edited_at = NOW(),
+            edited_by = ${user.id},
+            updated_at = ${editTimestamp}::timestamptz
+        WHERE id = ${id} AND salon_id = ${user.salon_id}
+          AND EXISTS (SELECT 1 FROM client_update)
+          AND EXISTS (SELECT 1 FROM visit_current)
+        RETURNING id
+      )
+      SELECT client_update.loyalty_points AS points_balance
+      FROM client_update CROSS JOIN visit_update
+    `];
+
+    transactionQueries.push(sql`
+      DELETE FROM visit_addons
+      WHERE visit_id = ${id}
+        AND EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+    `);
+    transactionQueries.push(sql`
+      DELETE FROM visit_services
+      WHERE visit_id = ${id}
+        AND EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+    `);
+    transactionQueries.push(sql`
+      DELETE FROM visit_workers
+      WHERE visit_id = ${id}
+        AND EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+    `);
+    for (const [index, s] of svcDetails.entries()) {
+      transactionQueries.push(sql`
+        INSERT INTO visit_services
+          (id, visit_id, service_id, quantity, price, unit_price, original_price,
+           discount_amount, discounted_by, worker_ids)
+        SELECT ${visitServiceIds[index]}, ${id}, ${s.id}, ${s.quantity}, ${s.price},
+          ${s.price}, ${s.originalPrice}, ${s.discountAmount},
+          ${s.isDiscounted ? user.id : null}, ${s.workerIds}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+      `);
+    }
+    for (const a of addonDetails) {
+      const visitServiceId = a.serviceIndex !== undefined ? visitServiceIds[a.serviceIndex] || null : null;
+      transactionQueries.push(sql`
+        INSERT INTO visit_addons (visit_id, addon_id, salon_id, quantity, price_at_time, visit_service_id)
+        SELECT ${id}, ${a.addon_id}, ${user.salon_id}, ${a.quantity}, ${a.price}, ${visitServiceId}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+      `);
+    }
+    for (const wid of workerIds) {
+      transactionQueries.push(sql`
+        INSERT INTO visit_workers (visit_id, worker_id, salon_id)
+        SELECT ${id}, ${wid}, ${user.salon_id}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${id} AND updated_at = ${editTimestamp}::timestamptz)
+        ON CONFLICT DO NOTHING
+      `);
+    }
+
+    const transactionResults = await sql.transaction(transactionQueries);
+    const [clientUpdate] = transactionResults[0] as any[];
+    if (!clientUpdate) {
+      const [currentClient] = await sql`
+        SELECT loyalty_points FROM clients WHERE id = ${visit.client_id} AND salon_id = ${user.salon_id}
+      `;
+      if (!currentClient) return NextResponse.json({ error: 'Related client not found' }, { status: 404 });
+      return NextResponse.json({
+        error: 'The client no longer has enough points for this redemption, or the sale was changed elsewhere',
+        available_points: Number(currentClient.loyalty_points || 0) + oldPointsRedeemed,
+      }, { status: 409 });
+    }
 
     // ── Update account transaction (reverse old, record new) ──
     try {
@@ -248,6 +362,9 @@ export async function PUT(
       receipt_number: visit.receipt_number,
       total_amount: newTotal,
       points_earned: newPoints,
+      points_redeemed: redeemPoints,
+      points_discount: pointsDiscount,
+      points_balance: Number(clientUpdate.points_balance),
       payment_method: effectivePaymentMethod,
       checkout_discount: checkoutDiscount,
       amount_paid: amountPaid,
@@ -333,9 +450,12 @@ export async function PATCH(
       receipt_number: visit.receipt_number,
       total_amount: Number(visit.total_amount),
       checkout_discount: Number(visit.checkout_discount || 0),
+      coupon_amount: Number(visit.coupon_amount || 0),
       previous_amount_paid: Number(visit.amount_paid),
       amount_paid: newAmountPaid,
       balance_due: newBalanceDue,
+      points_redeemed: Number(visit.points_redeemed || 0),
+      points_discount: Number(visit.points_discount || 0),
       payment_status: newStatus,
       payment_amount: addedPayment,
       payment_method: payment_method || visit.payment_method,
@@ -364,7 +484,9 @@ export async function DELETE(
     const { id } = await params;
 
     const [visit] = await sql`
-      SELECT id, client_id, total_amount, points_earned, is_active FROM visits
+      SELECT id, client_id, total_amount, checkout_discount, coupon_amount,
+             points_discount, points_earned, points_redeemed, is_active
+      FROM visits
       WHERE id = ${id} AND salon_id = ${user.salon_id}`;
 
     if (!visit || !visit.is_active) {
@@ -377,24 +499,32 @@ export async function DELETE(
 
     if (!client) return NextResponse.json({ error: 'Related client not found' }, { status: 404 });
 
-    await sql`
-      UPDATE visits SET
-        is_active = false, status = 'voided',
-        voided_at = NOW(), voided_by = ${user.id},
-        deleted_at = NOW(), deleted_by = ${user.id}, updated_at = NOW()
-      WHERE id = ${id} AND salon_id = ${user.salon_id} AND is_active = true`;
-
-    const nextPoints    = Math.max(0, Number(client.loyalty_points || 0) - Number(visit.points_earned || 0));
-    const nextTotalSpent = Math.max(0, Number(client.total_spent || 0) - Number(visit.total_amount || 0));
-    const nextVisits    = Math.max(0, Number(client.total_visits || 0) - 1);
-
-    await sql`
-      UPDATE clients SET
-        loyalty_points = ${nextPoints},
-        total_spent    = ${nextTotalSpent},
-        total_visits   = ${nextVisits},
-        updated_at     = NOW()
-      WHERE id = ${client.id} AND salon_id = ${user.salon_id}`;
+    const [voided] = await sql`
+      WITH voided_visit AS (
+        UPDATE visits SET
+          is_active = false, status = 'voided',
+          voided_at = NOW(), voided_by = ${user.id},
+          deleted_at = NOW(), deleted_by = ${user.id}, updated_at = NOW()
+        WHERE id = ${id} AND salon_id = ${user.salon_id} AND is_active = true
+        RETURNING client_id, total_amount, checkout_discount, coupon_amount,
+                  points_discount, points_earned, points_redeemed
+      ),
+      adjusted_client AS (
+        UPDATE clients c SET
+          loyalty_points = GREATEST(0, COALESCE(c.loyalty_points, 0)
+            - COALESCE(v.points_earned, 0) + COALESCE(v.points_redeemed, 0)),
+          total_spent = GREATEST(0, COALESCE(c.total_spent, 0) - GREATEST(0,
+            v.total_amount - COALESCE(v.checkout_discount, 0)
+              - COALESCE(v.coupon_amount, 0) - COALESCE(v.points_discount, 0))),
+          total_visits = GREATEST(0, COALESCE(c.total_visits, 0) - 1),
+          updated_at = NOW()
+        FROM voided_visit v
+        WHERE c.id = v.client_id AND c.salon_id = ${user.salon_id}
+        RETURNING c.id
+      )
+      SELECT id FROM adjusted_client
+    `;
+    if (!voided) return NextResponse.json({ error: 'Transaction not found' }, { status: 404 });
 
     return NextResponse.json({ success: true });
   } catch (error) {

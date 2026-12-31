@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'crypto';
 import { sql } from '@/lib/db';
 import { getCurrentUser } from '@/lib/auth';
 import { resolveBranchId } from '@/lib/defaultBranch';
@@ -146,14 +147,15 @@ export async function GET(request: NextRequest) {
       }
 
       const summaryRows = fromISO && toISO
-        ? await sql`SELECT total_amount, checkout_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid) AND created_at >= ${fromISO} AND created_at <= ${toISO}`
+        ? await sql`SELECT total_amount, checkout_discount, coupon_amount, points_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid) AND created_at >= ${fromISO} AND created_at <= ${toISO}`
         : fromISO
-        ? await sql`SELECT total_amount, checkout_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid) AND created_at >= ${fromISO}`
-        : await sql`SELECT total_amount, checkout_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid)`;
+        ? await sql`SELECT total_amount, checkout_discount, coupon_amount, points_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid) AND created_at >= ${fromISO}`
+        : await sql`SELECT total_amount, checkout_discount, coupon_amount, points_discount, payment_method, points_earned FROM visits WHERE salon_id = ${user.salon_id} AND is_active = ${isActive} AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid)`;
 
       const totals = summaryRows.reduce(
         (acc: any, row: any) => {
-          const amount = Number(row.total_amount || 0) - Number(row.checkout_discount || 0);
+          const amount = Number(row.total_amount || 0) - Number(row.checkout_discount || 0) -
+            Number(row.coupon_amount || 0) - Number(row.points_discount || 0);
           acc.totalSales += amount; acc.pointsAwarded += Number(row.points_earned || 0); acc.transactionCount += 1;
           if (row.payment_method === 'cash') acc.cashSales += amount;
           if (row.payment_method === 'mtn_mobile_money') acc.mtnSales += amount;
@@ -250,7 +252,7 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json();
-    const { client_id, services, payment_method, account_id, send_receipt, transaction_date, worker_id: legacyWorkerId, worker_ids: rawWorkerIds, addons = [], amount_paid: rawAmountPaid, checkout_discount: rawCheckoutDiscount, coupon_code } = body;
+    const { client_id, services, payment_method, account_id, send_receipt, transaction_date, worker_id: legacyWorkerId, worker_ids: rawWorkerIds, addons = [], amount_paid: rawAmountPaid, checkout_discount: rawCheckoutDiscount, coupon_code, points_redeemed: rawPointsRedeemed } = body;
     const workerIds: string[] = Array.isArray(rawWorkerIds) && rawWorkerIds.length > 0 ? rawWorkerIds : legacyWorkerId ? [legacyWorkerId] : [];
     const primaryWorkerId = workerIds[0] || null;
 
@@ -331,7 +333,36 @@ export async function POST(request: NextRequest) {
       };
     }
 
-    // Compute balance fields
+    const redeemPoints = rawPointsRedeemed === undefined ? 0 : Number(rawPointsRedeemed);
+    if (!Number.isInteger(redeemPoints) || redeemPoints < 0) {
+      return NextResponse.json({ error: 'Points to redeem must be a non-negative whole number' }, { status: 400 });
+    }
+
+    const [salon] = await sql`
+      SELECT name, phone, address, loyalty_points_per_ugx, loyalty_threshold,
+             loyalty_redemption_points, loyalty_redemption_value_ugx
+      FROM salons WHERE id = ${user.salon_id}
+    `;
+
+    if (redeemPoints > 0) {
+      const pointsPerConversion = Number(salon?.loyalty_redemption_points || 0);
+      const conversionValueUgx = Number(salon?.loyalty_redemption_value_ugx || 0);
+      const minimumPoints = Number(salon?.loyalty_threshold || 1000);
+      if (pointsPerConversion <= 0 || conversionValueUgx <= 0) {
+        return NextResponse.json({ error: 'Point redemption has not been configured for this salon' }, { status: 400 });
+      }
+      if (redeemPoints < minimumPoints) {
+        return NextResponse.json({ error: `At least ${minimumPoints} points are required to redeem` }, { status: 400 });
+      }
+      if (redeemPoints > Number(client.loyalty_points || 0)) {
+        return NextResponse.json({
+          error: `Not enough points. Available: ${Number(client.loyalty_points || 0)}`,
+          available_points: Number(client.loyalty_points || 0),
+        }, { status: 400 });
+      }
+    }
+
+    // Coupons are applied first; redeemed points discount the remaining balance.
     const checkoutDiscount = Math.max(0, Number(rawCheckoutDiscount) || 0);
     const subtotalAfterDiscount = Math.max(0, total - checkoutDiscount);
     if (appliedCoupon) {
@@ -339,46 +370,175 @@ export async function POST(request: NextRequest) {
         ? Math.round(subtotalAfterDiscount * (appliedCoupon.value / 100))
         : Math.min(appliedCoupon.remaining_value, subtotalAfterDiscount);
     }
-    const amountDue = Math.max(0, subtotalAfterDiscount - couponAmount);
+    const amountBeforePoints = Math.max(0, subtotalAfterDiscount - couponAmount);
+    const pointsDiscount = redeemPoints > 0
+      ? Math.floor((redeemPoints * Number(salon?.loyalty_redemption_value_ugx)) /
+          Number(salon?.loyalty_redemption_points))
+      : 0;
+    if (redeemPoints > 0 && pointsDiscount <= 0) {
+      return NextResponse.json({ error: 'Those points do not convert to a UGX discount; redeem more points' }, { status: 400 });
+    }
+    if (pointsDiscount > amountBeforePoints) {
+      return NextResponse.json({ error: 'Points cannot discount more than the remaining sale balance' }, { status: 400 });
+    }
+    const amountDue = Math.max(0, amountBeforePoints - pointsDiscount);
     const amountPaid = rawAmountPaid !== undefined && rawAmountPaid !== null
       ? Math.max(0, Number(rawAmountPaid))
       : amountDue; // default: fully paid
     const balanceDue = Math.max(0, amountDue - amountPaid);
     const paymentStatus = balanceDue === 0 ? 'paid' : 'partial';
 
-    const [salon] = await sql`SELECT name, phone, address, loyalty_points_per_ugx FROM salons WHERE id = ${user.salon_id}`;
     const loyaltyRate = salon?.loyalty_points_per_ugx || 10;
-    // No points if a coupon was used, a checkout discount was applied, or any service was individually discounted
-    const hasAnyDiscount = checkoutDiscount > 0 || serviceDetails.some(s => s.isDiscounted);
+    // No points are earned on any discounted sale, including point redemption.
+    const hasAnyDiscount = checkoutDiscount > 0 || redeemPoints > 0 || serviceDetails.some(s => s.isDiscounted);
     const totalPoints = appliedCoupon || hasAnyDiscount ? 0 : serviceDetails.reduce((sum, s) =>
       sum + Math.floor((s.price * s.quantity / 1000) * loyaltyRate), 0);
 
     const receiptNumber = generateReceiptNumber(salon?.name || 'SALON');
     const visitBranchId = await resolveBranchId(user);
+    const visitId = randomUUID();
+    const couponToRedeem = appliedCoupon && couponAmount > 0 ? appliedCoupon : null;
+    const visitServiceIds = serviceDetails.map(() => randomUUID());
 
-    const visitRows = visitCreatedAt
-      ? await sql`INSERT INTO visits (salon_id, branch_id, client_id, staff_id, total_amount, payment_method, points_earned, receipt_number, status, is_active, recorded_at, worker_id, created_at, amount_paid, checkout_discount, balance_due, payment_status, coupon_id, coupon_amount) VALUES (${user.salon_id}, ${visitBranchId}, ${client_id}, ${user.id}, ${total}, ${effectivePaymentMethod}, ${totalPoints}, ${receiptNumber}, 'completed', true, NOW(), ${primaryWorkerId}, ${visitCreatedAt}, ${amountPaid}, ${checkoutDiscount}, ${balanceDue}, ${paymentStatus}, ${appliedCoupon?.id || null}, ${couponAmount}) RETURNING *`
-      : await sql`INSERT INTO visits (salon_id, branch_id, client_id, staff_id, total_amount, payment_method, points_earned, receipt_number, status, is_active, recorded_at, worker_id, amount_paid, checkout_discount, balance_due, payment_status, coupon_id, coupon_amount) VALUES (${user.salon_id}, ${visitBranchId}, ${client_id}, ${user.id}, ${total}, ${effectivePaymentMethod}, ${totalPoints}, ${receiptNumber}, 'completed', true, NOW(), ${primaryWorkerId}, ${amountPaid}, ${checkoutDiscount}, ${balanceDue}, ${paymentStatus}, ${appliedCoupon?.id || null}, ${couponAmount}) RETURNING *`;
-    const [visit] = visitRows;
+    const createVisitQuery = sql`
+      WITH coupon_row AS (
+        SELECT id, remaining_value
+        FROM coupons
+        WHERE id = ${couponToRedeem?.id || null}::uuid
+        FOR UPDATE
+      ),
+      coupon_guard AS (
+        SELECT 1 AS allowed
+        WHERE ${!couponToRedeem} OR EXISTS (
+          SELECT 1
+          FROM coupons c
+          JOIN coupon_row cr ON cr.id = c.id
+          WHERE c.salon_id = ${user.salon_id}
+            AND c.status = 'active'
+            AND cr.remaining_value > 0
+            AND (c.expires_at IS NULL OR c.expires_at >= NOW())
+            AND (${couponToRedeem?.discount_type === 'percentage' || false}
+                 OR cr.remaining_value >= ${couponAmount})
+        )
+      ),
+      client_update AS (
+        UPDATE clients
+        SET loyalty_points = COALESCE(loyalty_points, 0) - ${redeemPoints} + ${totalPoints},
+            total_spent = COALESCE(total_spent, 0) + ${amountDue},
+            total_visits = COALESCE(total_visits, 0) + 1,
+            last_visit = COALESCE(${visitCreatedAt || null}::timestamptz, NOW()),
+            last_visit_branch_id = ${visitBranchId},
+            updated_at = NOW()
+        WHERE id = ${client_id}
+          AND salon_id = ${user.salon_id}
+          AND COALESCE(loyalty_points, 0) >= ${redeemPoints}
+          AND EXISTS (SELECT 1 FROM coupon_guard)
+        RETURNING id, loyalty_points
+      ),
+      coupon_update AS (
+        UPDATE coupons c
+        SET remaining_value = CASE
+              WHEN ${couponToRedeem?.discount_type === 'percentage' || false} THEN 0
+              ELSE GREATEST(0, cr.remaining_value - ${couponAmount})
+            END,
+            status = CASE
+              WHEN ${couponToRedeem?.discount_type === 'percentage' || false}
+                   OR cr.remaining_value <= ${couponAmount} THEN 'used'
+              ELSE 'active'
+            END
+        FROM coupon_row cr
+        WHERE c.id = cr.id
+          AND EXISTS (SELECT 1 FROM client_update)
+        RETURNING c.id
+      ),
+      coupon_gate AS (
+        SELECT cu.id
+        FROM client_update cu
+        WHERE ${!couponToRedeem} OR EXISTS (SELECT 1 FROM coupon_update)
+      ),
+      visit_insert AS (
+        INSERT INTO visits (
+          id, salon_id, branch_id, client_id, staff_id, total_amount, payment_method,
+          points_earned, points_redeemed, points_discount, receipt_number, status,
+          is_active, recorded_at, worker_id, created_at, amount_paid, checkout_discount,
+          balance_due, payment_status, coupon_id, coupon_amount
+        )
+        SELECT
+          ${visitId}, ${user.salon_id}, ${visitBranchId}, ${client_id}, ${user.id},
+          ${total}, ${effectivePaymentMethod}, ${totalPoints}, ${redeemPoints},
+          ${pointsDiscount}, ${receiptNumber}, 'completed', true, NOW(), ${primaryWorkerId},
+          COALESCE(${visitCreatedAt || null}::timestamptz, NOW()), ${amountPaid},
+          ${checkoutDiscount}, ${balanceDue}, ${paymentStatus},
+          ${couponToRedeem?.id || null}, ${couponAmount}
+        FROM coupon_gate
+        RETURNING *
+      )
+      SELECT visit_insert.*, client_update.loyalty_points AS points_balance
+      FROM visit_insert
+      CROSS JOIN client_update
+    `;
 
+    const transactionQueries = [createVisitQuery];
     for (const wid of workerIds) {
-      await sql`INSERT INTO visit_workers (visit_id, worker_id, salon_id) VALUES (${visit.id}, ${wid}, ${user.salon_id}) ON CONFLICT DO NOTHING`;
+      transactionQueries.push(sql`
+        INSERT INTO visit_workers (visit_id, worker_id, salon_id)
+        SELECT ${visitId}, ${wid}, ${user.salon_id}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${visitId} AND salon_id = ${user.salon_id})
+        ON CONFLICT DO NOTHING
+      `);
     }
-
-    const visitServiceIds: string[] = [];
-    for (const s of serviceDetails) {
-      const [vs] = await sql`INSERT INTO visit_services (visit_id, service_id, quantity, price, unit_price, original_price, discount_amount, discounted_by, worker_ids) VALUES (${visit.id}, ${s.id}, ${s.quantity}, ${s.price}, ${s.price}, ${s.originalPrice}, ${s.discountAmount}, ${s.isDiscounted ? user.id : null}, ${s.workerIds}) RETURNING id`;
-      visitServiceIds.push(vs.id);
+    for (const [index, s] of serviceDetails.entries()) {
+      transactionQueries.push(sql`
+        INSERT INTO visit_services
+          (id, visit_id, service_id, quantity, price, unit_price, original_price,
+           discount_amount, discounted_by, worker_ids)
+        SELECT ${visitServiceIds[index]}, ${visitId}, ${s.id}, ${s.quantity},
+          ${s.price}, ${s.price}, ${s.originalPrice}, ${s.discountAmount},
+          ${s.isDiscounted ? user.id : null}, ${s.workerIds}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${visitId} AND salon_id = ${user.salon_id})
+      `);
     }
-
     for (const a of addonDetails) {
-      const vsId = a.serviceIndex !== undefined && visitServiceIds[a.serviceIndex] ? visitServiceIds[a.serviceIndex] : null;
-      await sql`INSERT INTO visit_addons (visit_id, addon_id, salon_id, quantity, price_at_time, visit_service_id) VALUES (${visit.id}, ${a.addon_id}, ${user.salon_id}, ${a.quantity}, ${a.price}, ${vsId})`;
+      const visitServiceId = a.serviceIndex !== undefined ? visitServiceIds[a.serviceIndex] || null : null;
+      transactionQueries.push(sql`
+        INSERT INTO visit_addons (visit_id, addon_id, salon_id, quantity, price_at_time, visit_service_id)
+        SELECT ${visitId}, ${a.addon_id}, ${user.salon_id}, ${a.quantity}, ${a.price}, ${visitServiceId}
+        WHERE EXISTS (SELECT 1 FROM visits WHERE id = ${visitId} AND salon_id = ${user.salon_id})
+      `);
+    }
+    if (couponToRedeem) {
+      transactionQueries.push(sql`
+        INSERT INTO coupon_redemptions
+          (coupon_id, visit_id, salon_id, amount_used, remaining_after, redeemed_by)
+        SELECT ${couponToRedeem.id}, ${visitId}, ${user.salon_id}, ${couponAmount},
+          c.remaining_value, ${user.id}
+        FROM coupons c
+        WHERE c.id = ${couponToRedeem.id}
+          AND EXISTS (SELECT 1 FROM visits WHERE id = ${visitId} AND salon_id = ${user.salon_id})
+      `);
     }
 
-    const newPoints = Number(client.loyalty_points || 0) + totalPoints;
-    await sql`UPDATE clients SET loyalty_points = ${newPoints}, total_spent = ${Number(client.total_spent || 0) + amountDue}, total_visits = ${Number(client.total_visits || 0) + 1}, last_visit = ${visit.created_at}, last_visit_branch_id = ${visitBranchId}, updated_at = NOW() WHERE id = ${client_id} AND salon_id = ${user.salon_id}`;
-    // Note: total_amount stores subtotal (before checkout discount). Revenue queries subtract checkout_discount.
+    const transactionResults = await sql.transaction(transactionQueries);
+    const [visit] = transactionResults[0] as any[];
+    if (!visit) {
+      const [latestClient] = await sql`
+        SELECT loyalty_points FROM clients WHERE id = ${client_id} AND salon_id = ${user.salon_id}
+      `;
+      if (!latestClient) return NextResponse.json({ error: 'Client not found' }, { status: 404 });
+      if (Number(latestClient.loyalty_points || 0) < redeemPoints) {
+        return NextResponse.json({
+          error: `Not enough points. Available: ${Number(latestClient.loyalty_points || 0)}`,
+          available_points: Number(latestClient.loyalty_points || 0),
+        }, { status: 409 });
+      }
+      if (couponToRedeem) {
+        return NextResponse.json({ error: 'This coupon was just used or is no longer available. Please validate it again.' }, { status: 409 });
+      }
+      return NextResponse.json({ error: 'The sale could not be created. Please try again.' }, { status: 409 });
+    }
+
+    const newPoints = Number(visit.points_balance || 0);
+    // total_amount is the subtotal; reports subtract checkout, coupon, and point discounts.
 
     try {
       if (amountPaid > 0 && resolvedAccount) {
@@ -386,21 +546,6 @@ export async function POST(request: NextRequest) {
       }
     } catch (accErr) {
       console.error('Account transaction record error (non-fatal):', accErr);
-    }
-
-    // Redeem coupon. Percentage coupons are single-use — fully consumed in
-    // one redemption regardless of how much it actually discounted.
-    if (appliedCoupon && couponAmount > 0) {
-      const newRemaining = appliedCoupon.discount_type === 'percentage'
-        ? 0
-        : Math.max(0, appliedCoupon.remaining_value - couponAmount);
-      const newStatus = newRemaining === 0 ? 'used' : 'active';
-      await sql`
-        UPDATE coupons SET remaining_value = ${newRemaining}, status = ${newStatus}
-        WHERE id = ${appliedCoupon.id}`;
-      await sql`
-        INSERT INTO coupon_redemptions (coupon_id, visit_id, salon_id, amount_used, remaining_after, redeemed_by)
-        VALUES (${appliedCoupon.id}, ${visit.id}, ${user.salon_id}, ${couponAmount}, ${newRemaining}, ${user.id})`;
     }
 
     let smsResult: { success: boolean; error?: string; messageId?: string } | null = null;
@@ -412,7 +557,8 @@ export async function POST(request: NextRequest) {
 
       const smsText = renderSmsTemplate(template, {
         salonName: salon?.name || 'Salon', clientName: client.name || 'Client', services: servicesText,
-        total: Number(total).toLocaleString(), pointsEarned: String(totalPoints), totalPoints: String(newPoints),
+        total: Number(amountDue).toLocaleString(), pointsEarned: String(totalPoints), totalPoints: String(newPoints),
+        pointsRedeemed: String(redeemPoints), pointsDiscount: String(pointsDiscount),
         receiptNumber, paymentMethod: effectivePaymentMethod,
       });
 
@@ -427,14 +573,23 @@ export async function POST(request: NextRequest) {
       const receipt = generateReceiptMessage({
         receiptNumber, clientName: client.name,
         services: serviceDetails.map(s => ({ name: s.name, price: s.price, quantity: s.quantity })),
-        total, paymentMethod: effectivePaymentMethod, pointsEarned: totalPoints, totalPoints: newPoints,
+        total: amountDue, paymentMethod: effectivePaymentMethod, pointsEarned: totalPoints, totalPoints: newPoints,
+        pointsRedeemed: redeemPoints, pointsDiscount,
         salonName: salon?.name || 'Salon', salonPhone: salon?.phone || '+256 700 000 000',
         salonAddress: salon?.address || '123 Main Street, Kampala',
       });
       console.log('WhatsApp Receipt (Demo Mode):', receipt);
     }
 
-    return NextResponse.json({ ...visit, services: serviceDetails, client, sms: smsResult }, { status: 201 });
+    return NextResponse.json({
+      ...visit,
+      points_redeemed: redeemPoints,
+      points_discount: pointsDiscount,
+      points_balance: newPoints,
+      services: serviceDetails,
+      client,
+      sms: smsResult,
+    }, { status: 201 });
   } catch (error) {
     console.error('Visits POST error:', error);
     return NextResponse.json({ error: 'Internal server error' }, { status: 500 });

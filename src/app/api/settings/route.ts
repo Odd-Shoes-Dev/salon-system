@@ -11,7 +11,8 @@ export async function GET() {
     const [data] = await sql`
       SELECT id, name, phone, email, address, city, slogan, logo_url, google_review_url,
              theme_primary_color, theme_secondary_color, loyalty_points_per_ugx,
-             loyalty_threshold, referral_points_reward, birthday_discount_percent,
+             loyalty_threshold, loyalty_redemption_points, loyalty_redemption_value_ugx,
+             referral_points_reward, birthday_discount_percent,
              birthday_sms_template, referral_sms_enabled, birthday_sms_enabled,
              require_confirm_sensitive, require_confirm_general
       FROM salons WHERE id = ${user.salon_id}
@@ -33,7 +34,7 @@ export async function PUT(request: NextRequest) {
     }
 
     const body = await request.json();
-    const allowed = ['name', 'phone', 'email', 'address', 'city', 'slogan', 'logo_url', 'google_review_url', 'theme_primary_color', 'theme_secondary_color', 'loyalty_points_per_ugx', 'loyalty_threshold', 'referral_points_reward', 'birthday_discount_percent', 'birthday_sms_template', 'referral_sms_enabled', 'birthday_sms_enabled', 'require_confirm_sensitive', 'require_confirm_general'];
+    const allowed = ['name', 'phone', 'email', 'address', 'city', 'slogan', 'logo_url', 'google_review_url', 'theme_primary_color', 'theme_secondary_color', 'referral_points_reward', 'birthday_discount_percent', 'birthday_sms_template', 'referral_sms_enabled', 'birthday_sms_enabled', 'require_confirm_sensitive', 'require_confirm_general'];
     const patch: Record<string, unknown> = { updated_at: new Date().toISOString() };
     for (const key of allowed) {
       if (key in body) patch[key] = body[key];
@@ -53,8 +54,6 @@ export async function PUT(request: NextRequest) {
         google_review_url         = ${patch.google_review_url as string ?? null},
         theme_primary_color       = ${patch.theme_primary_color as string ?? '#2563EB'},
         theme_secondary_color     = ${patch.theme_secondary_color as string ?? '#F59E0B'},
-        loyalty_points_per_ugx    = ${patch.loyalty_points_per_ugx as number ?? 1},
-        loyalty_threshold         = ${patch.loyalty_threshold as number ?? 1000},
         referral_points_reward    = ${patch.referral_points_reward as number ?? 50},
         birthday_discount_percent = ${patch.birthday_discount_percent as number ?? 0},
         birthday_sms_template     = ${patch.birthday_sms_template as string ?? null},

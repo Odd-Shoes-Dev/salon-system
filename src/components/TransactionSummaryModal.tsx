@@ -24,6 +24,9 @@ export interface TransactionSummaryData {
   totalDiscount?: number;
   checkoutDiscount?: number;
   couponDiscount?: number;
+  pointsRedeemed?: number;
+  pointsDiscount?: number;
+  pointsBalance?: number;
   amountPaid?: number;
   balanceDue?: number;
   pointsEarned: number;
@@ -57,7 +60,8 @@ export function TransactionSummaryModal({
       ? new Date(transaction.date).toLocaleString('en-UG', { dateStyle: 'medium', timeStyle: 'short' })
       : new Date().toLocaleString('en-UG', { dateStyle: 'medium', timeStyle: 'short' });
 
-    const amountDue = transaction.total - (transaction.checkoutDiscount || 0) - (transaction.couponDiscount || 0);
+    const amountDue = transaction.total - (transaction.checkoutDiscount || 0) -
+      (transaction.couponDiscount || 0) - (transaction.pointsDiscount || 0);
     const isOverpaid = transaction.amountPaid !== undefined && transaction.amountPaid > amountDue;
 
     const servicesRows = transaction.services
@@ -136,11 +140,12 @@ export function TransactionSummaryModal({
     ${transaction.totalDiscount && transaction.totalDiscount > 0 ? `<tr style="font-size:12px"><td colspan="2" style="padding:4px">Per-service Discount</td><td style="padding:4px;text-align:right">-${formatCurrency(transaction.totalDiscount)}</td></tr>` : ''}
     ${transaction.checkoutDiscount && transaction.checkoutDiscount > 0 ? `<tr style="font-size:12px"><td colspan="2" style="padding:4px">Checkout Discount</td><td style="padding:4px;text-align:right">-${formatCurrency(transaction.checkoutDiscount)}</td></tr>` : ''}
     ${transaction.couponDiscount && transaction.couponDiscount > 0 ? `<tr style="font-size:12px"><td colspan="2" style="padding:4px">Coupon</td><td style="padding:4px;text-align:right">-${formatCurrency(transaction.couponDiscount)}</td></tr>` : ''}
+    ${transaction.pointsDiscount && transaction.pointsDiscount > 0 ? `<tr style="font-size:12px"><td colspan="2" style="padding:4px">Points redeemed (${transaction.pointsRedeemed || 0})</td><td style="padding:4px;text-align:right">-${formatCurrency(transaction.pointsDiscount)}</td></tr>` : ''}
     <tr class="total-row">
       <td colspan="2">TOTAL</td>
       <td>${formatCurrency(isOverpaid ? transaction.amountPaid! : transaction.total)}</td>
     </tr>
-    ${!isOverpaid && (((transaction.checkoutDiscount || 0) > 0) || ((transaction.couponDiscount || 0) > 0) || (transaction.amountPaid !== undefined && transaction.amountPaid !== transaction.total)) ? `<tr style="font-size:13px"><td colspan="2" style="padding:6px 4px 2px">Amount Due</td><td style="padding:6px 4px 2px;text-align:right">${formatCurrency(transaction.total - (transaction.checkoutDiscount || 0) - (transaction.couponDiscount || 0))}</td></tr>` : ''}
+    ${!isOverpaid && (((transaction.checkoutDiscount || 0) > 0) || ((transaction.couponDiscount || 0) > 0) || ((transaction.pointsDiscount || 0) > 0) || (transaction.amountPaid !== undefined && transaction.amountPaid !== transaction.total)) ? `<tr style="font-size:13px"><td colspan="2" style="padding:6px 4px 2px">Amount Due</td><td style="padding:6px 4px 2px;text-align:right">${formatCurrency(amountDue)}</td></tr>` : ''}
     ${!isOverpaid && transaction.amountPaid !== undefined && transaction.amountPaid !== transaction.total ? `<tr style="font-size:13px"><td colspan="2" style="padding:2px 4px">Amount Paid</td><td style="padding:2px 4px;text-align:right">${formatCurrency(transaction.amountPaid)}</td></tr>` : ''}
   </table>
   ${transaction.balanceDue && transaction.balanceDue > 0
@@ -155,6 +160,7 @@ export function TransactionSummaryModal({
     <span class="bold">Payment:</span> ${formatPaymentMethod(transaction.paymentMethod)}
   </div>
   ${transaction.pointsEarned > 0 ? `<div class="points">&#9733; ${transaction.pointsEarned} loyalty points earned</div>` : ''}
+  ${transaction.pointsRedeemed && transaction.pointsRedeemed > 0 ? `<div class="points">${transaction.pointsRedeemed} loyalty points redeemed${transaction.pointsBalance !== undefined ? ` · ${transaction.pointsBalance} remaining` : ''}</div>` : ''}
   <div class="footer">Thank you for visiting ${salon?.name ?? 'us'}!<br/>Please come again.</div>
 </body>
 </html>`;
@@ -202,16 +208,20 @@ export function TransactionSummaryModal({
       .map((service) => `${service.name} x${service.quantity}`)
       .join(', ');
 
-    const fallbackText = `Thank you ${transaction.clientName} for visiting ${salon?.name || 'our salon'}. Receipt: ${transaction.receiptNumber}. Services: ${servicesText}. Total: ${formatCurrency(transaction.total)}. Points earned: ${transaction.pointsEarned}.`;
+    const amountDue = transaction.total - (transaction.checkoutDiscount || 0) -
+      (transaction.couponDiscount || 0) - (transaction.pointsDiscount || 0);
+    const fallbackText = `Thank you ${transaction.clientName} for visiting ${salon?.name || 'our salon'}. Receipt: ${transaction.receiptNumber}. Services: ${servicesText}. Total due: ${formatCurrency(amountDue)}. Points earned: ${transaction.pointsEarned}.${transaction.pointsRedeemed ? ` Points redeemed: ${transaction.pointsRedeemed} (${formatCurrency(transaction.pointsDiscount || 0)}).` : ''}`;
 
     const renderTemplate = (template: string) => {
       const map: Record<string, string> = {
         salonName: salon?.name || 'Salon',
         clientName: transaction.clientName,
         services: servicesText,
-        total: transaction.total.toLocaleString(),
+        total: amountDue.toLocaleString(),
         pointsEarned: String(transaction.pointsEarned),
-        totalPoints: '-',
+        totalPoints: String(transaction.pointsBalance ?? '-'),
+        pointsRedeemed: String(transaction.pointsRedeemed || 0),
+        pointsDiscount: String(transaction.pointsDiscount || 0),
         receiptNumber: transaction.receiptNumber,
         paymentMethod: formatPaymentMethod(transaction.paymentMethod),
       };
@@ -286,7 +296,8 @@ export function TransactionSummaryModal({
           </div>
 
           {(() => {
-            const amountDue = transaction.total - (transaction.checkoutDiscount || 0) - (transaction.couponDiscount || 0);
+            const amountDue = transaction.total - (transaction.checkoutDiscount || 0) -
+              (transaction.couponDiscount || 0) - (transaction.pointsDiscount || 0);
             const isOverpaid = transaction.amountPaid !== undefined && transaction.amountPaid > amountDue;
             return (
               <>
@@ -370,10 +381,24 @@ export function TransactionSummaryModal({
                   </div>
                 ) : null}
 
+                {transaction.pointsDiscount && transaction.pointsDiscount > 0 ? (
+                  <div className="flex items-center justify-between p-4 rounded-lg border border-amber-200 bg-amber-50">
+                    <p className="font-medium text-amber-800">
+                      Points Redeemed ({transaction.pointsRedeemed || 0})
+                    </p>
+                    <p className="text-lg font-bold text-amber-700">-{formatCurrency(transaction.pointsDiscount)}</p>
+                  </div>
+                ) : null}
+
                 <div className="flex items-center justify-between p-4 rounded-lg border border-gray-200 bg-gray-50">
                   <p className="font-medium text-gray-700">Points Earned</p>
                   <p className="text-lg font-bold text-brand-primary">+{transaction.pointsEarned}</p>
                 </div>
+                {transaction.pointsRedeemed && transaction.pointsRedeemed > 0 && transaction.pointsBalance !== undefined && (
+                  <p className="text-right text-sm text-gray-600">
+                    Points remaining: {transaction.pointsBalance.toLocaleString()}
+                  </p>
+                )}
 
                 <div className="flex items-center justify-between p-4 rounded-lg border border-gray-200 bg-gray-50">
                   <p className="text-lg font-semibold text-gray-900">Total</p>
@@ -381,9 +406,9 @@ export function TransactionSummaryModal({
                 </div>
 
                 {/* Payment breakdown — shown for underpayment or checkout discount (not overpayment) */}
-                {!isOverpaid && (((transaction.checkoutDiscount || 0) > 0) || ((transaction.couponDiscount || 0) > 0) || (transaction.amountPaid !== undefined && transaction.amountPaid !== transaction.total)) && (
+                {!isOverpaid && (((transaction.checkoutDiscount || 0) > 0) || ((transaction.couponDiscount || 0) > 0) || ((transaction.pointsDiscount || 0) > 0) || (transaction.amountPaid !== undefined && transaction.amountPaid !== transaction.total)) && (
                   <div className="space-y-2 p-4 rounded-lg border border-gray-200 bg-gray-50">
-                    {((transaction.checkoutDiscount || 0) > 0 || (transaction.couponDiscount || 0) > 0) && amountDue > 0 && (
+                    {((transaction.checkoutDiscount || 0) > 0 || (transaction.couponDiscount || 0) > 0 || (transaction.pointsDiscount || 0) > 0) && amountDue > 0 && (
                       <div className="flex items-center justify-between text-sm">
                         <span className="text-gray-600">Amount Due</span>
                         <span className="font-semibold">{formatCurrency(amountDue)}</span>

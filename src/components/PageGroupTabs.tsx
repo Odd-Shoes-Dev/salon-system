@@ -42,6 +42,7 @@ export const CLIENT_TABS:  Tab[] = [
   { label: 'Clients',   href: '/clients' },
   { label: 'Bookings',  href: '/bookings' },
   { label: 'Birthdays', href: '/birthdays' },
+  { label: 'Loyalty',   href: '/loyalty' },
 ];
 
 export const SERVICE_TABS: Tab[] = [

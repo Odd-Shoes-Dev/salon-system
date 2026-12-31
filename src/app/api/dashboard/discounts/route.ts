@@ -56,16 +56,16 @@ export async function GET(request: NextRequest) {
 
     const checkoutDiscountRows = periodEnd
       ? await sql`
-          SELECT checkout_discount FROM visits
+          SELECT checkout_discount + COALESCE(coupon_amount, 0) + COALESCE(points_discount, 0) AS checkout_discount FROM visits
           WHERE salon_id = ${user.salon_id} AND is_active = true
             AND created_at >= ${periodStart} AND created_at <= ${periodEnd}
-            AND checkout_discount > 0
+            AND (checkout_discount > 0 OR coupon_amount > 0 OR points_discount > 0)
             AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid)`
       : await sql`
-          SELECT checkout_discount FROM visits
+          SELECT checkout_discount + COALESCE(coupon_amount, 0) + COALESCE(points_discount, 0) AS checkout_discount FROM visits
           WHERE salon_id = ${user.salon_id} AND is_active = true
             AND created_at >= ${periodStart}
-            AND checkout_discount > 0
+            AND (checkout_discount > 0 OR coupon_amount > 0 OR points_discount > 0)
             AND (${branchId}::uuid IS NULL OR branch_id = ${branchId}::uuid)`;
 
     const serviceDiscountTotal = serviceDiscountRows.reduce((s: number, r: any) => s + Number(r.discount_amount || 0), 0);

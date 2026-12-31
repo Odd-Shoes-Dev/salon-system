@@ -40,7 +40,8 @@ const emptyBranchForm = { name: '', address: '', phone: '', email: '' };
 
 const SMS_VARS = [
   '{salonName}', '{clientName}', '{services}', '{total}',
-  '{pointsEarned}', '{totalPoints}', '{receiptNumber}', '{paymentMethod}',
+  '{pointsEarned}', '{totalPoints}', '{pointsRedeemed}', '{pointsDiscount}',
+  '{receiptNumber}', '{paymentMethod}',
 ];
 
 const BIRTHDAY_VARS = ['{clientName}', '{salonName}', '{discountPercent}'];
@@ -59,8 +60,6 @@ interface SalonSettings {
   google_review_url: string;
   theme_primary_color: string;
   theme_secondary_color: string;
-  loyalty_points_per_ugx: number;
-  loyalty_threshold: number;
   referral_points_reward: number;
   birthday_discount_percent: number;
   birthday_sms_template: string;
@@ -68,6 +67,13 @@ interface SalonSettings {
   birthday_sms_enabled: boolean;
   require_confirm_sensitive: boolean;
   require_confirm_general: boolean;
+}
+
+interface LoyaltySettingsForm {
+  loyalty_points_per_ugx: number;
+  loyalty_threshold: number;
+  loyalty_redemption_points: number | null;
+  loyalty_redemption_value_ugx: number | null;
 }
 
 interface ReferralSource {
@@ -102,7 +108,7 @@ const BOOKING_DEFAULTS: BookingSettingsForm = {
 const DEFAULTS: SalonSettings = {
   name: '', phone: '', email: '', address: '', city: '', slogan: '',
   logo_url: '', google_review_url: '', theme_primary_color: '#E31C23', theme_secondary_color: '#111827',
-  loyalty_points_per_ugx: 10, loyalty_threshold: 1000, referral_points_reward: 50,
+  referral_points_reward: 50,
   birthday_discount_percent: 0,
   birthday_sms_template: DEFAULT_BIRTHDAY_TEMPLATE,
   referral_sms_enabled: true,
@@ -111,15 +117,24 @@ const DEFAULTS: SalonSettings = {
   require_confirm_general: false,
 };
 
+const LOYALTY_DEFAULTS: LoyaltySettingsForm = {
+  loyalty_points_per_ugx: 10,
+  loyalty_threshold: 1000,
+  loyalty_redemption_points: null,
+  loyalty_redemption_value_ugx: null,
+};
+
 export default function SettingsPage() {
   const { user } = useUser();
   const [tab, setTab]           = useState<Tab>('general');
   const [loading, setLoading]   = useState(true);
   const [saving, setSaving]     = useState(false);
+  const [loyaltySaving, setLoyaltySaving] = useState(false);
   const { run, isPending } = useAsyncAction();
   const { guardAction, SecurityModal } = useSecurityConfirm();
   const { confirm, ConfirmModal } = useConfirm();
   const [form, setForm]         = useState<SalonSettings>(DEFAULTS);
+  const [loyaltyForm, setLoyaltyForm] = useState<LoyaltySettingsForm>(LOYALTY_DEFAULTS);
 
   // SMS state
   const [smsTemplate, setSmsTemplate] = useState('');
@@ -360,8 +375,6 @@ export default function SettingsPage() {
         google_review_url:      data.google_review_url      ?? '',
         theme_primary_color:    data.theme_primary_color    ?? '#E31C23',
         theme_secondary_color:  data.theme_secondary_color  ?? '#111827',
-        loyalty_points_per_ugx:   data.loyalty_points_per_ugx   ?? 10,
-        loyalty_threshold:         data.loyalty_threshold         ?? 1000,
         referral_points_reward:       data.referral_points_reward       ?? 50,
         birthday_discount_percent:     data.birthday_discount_percent     ?? 0,
         birthday_sms_template:         data.birthday_sms_template         ?? DEFAULT_BIRTHDAY_TEMPLATE,
@@ -369,6 +382,12 @@ export default function SettingsPage() {
         birthday_sms_enabled:          data.birthday_sms_enabled          ?? true,
         require_confirm_sensitive:     data.require_confirm_sensitive     ?? false,
         require_confirm_general:       data.require_confirm_general       ?? false,
+      });
+      setLoyaltyForm({
+        loyalty_points_per_ugx: data.loyalty_points_per_ugx ?? 10,
+        loyalty_threshold: data.loyalty_threshold ?? 1000,
+        loyalty_redemption_points: data.loyalty_redemption_points ?? null,
+        loyalty_redemption_value_ugx: data.loyalty_redemption_value_ugx ?? null,
       });
     } catch {
       toast.error('Failed to load settings');
@@ -444,6 +463,31 @@ export default function SettingsPage() {
       setSaving(false);
     }
   };
+
+  const saveLoyaltySettings = () => run('save-loyalty', () => guardAction('sensitive', async () => {
+    setLoyaltySaving(true);
+    try {
+      const res = await fetch('/api/settings/loyalty', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          loyalty_points_per_ugx: loyaltyForm.loyalty_points_per_ugx,
+          loyalty_threshold: loyaltyForm.loyalty_threshold,
+          loyalty_redemption_points: loyaltyForm.loyalty_redemption_points,
+          loyalty_redemption_value_ugx: loyaltyForm.loyalty_redemption_value_ugx,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json();
+        throw new Error(data.error || 'Failed to save loyalty settings');
+      }
+      toast.success('Loyalty settings saved');
+    } catch (error: any) {
+      toast.error(error.message || 'Failed to save loyalty settings');
+    } finally {
+      setLoyaltySaving(false);
+    }
+  }));
 
   const saveSmsTemplate = async () => {
     setSmsSaving(true);
@@ -710,23 +754,60 @@ export default function SettingsPage() {
                   <label className="block text-sm font-medium text-gray-700 mb-1">Points per 1,000 UGX</label>
                   <NumberInput
                     min={1}
-                    value={form.loyalty_points_per_ugx}
-                    onChange={e => set('loyalty_points_per_ugx', Number(e.target.value))}
+                    value={loyaltyForm.loyalty_points_per_ugx}
+                    onChange={e => setLoyaltyForm(prev => ({ ...prev, loyalty_points_per_ugx: Number(e.target.value) }))}
                     disabled={!canEdit}
                     className="input w-full"
                   />
                 </div>
                 <div>
-                  <label className="block text-sm font-medium text-gray-700 mb-1">Points needed for reward</label>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Minimum points to redeem</label>
                   <NumberInput
                     min={1}
-                    value={form.loyalty_threshold}
-                    onChange={e => set('loyalty_threshold', Number(e.target.value))}
+                    value={loyaltyForm.loyalty_threshold}
+                    onChange={e => setLoyaltyForm(prev => ({ ...prev, loyalty_threshold: Number(e.target.value) }))}
                     disabled={!canEdit}
                     className="input w-full"
                   />
                 </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">Points in one conversion</label>
+                  <NumberInput
+                    min={1}
+                    value={loyaltyForm.loyalty_redemption_points ?? ''}
+                    onChange={e => setLoyaltyForm(prev => ({ ...prev, loyalty_redemption_points: e.target.value === '' ? null : Number(e.target.value) }))}
+                    disabled={!canEdit}
+                    className="input w-full"
+                    placeholder="Not configured"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-gray-700 mb-1">UGX discount for those points</label>
+                  <NumberInput
+                    min={1}
+                    value={loyaltyForm.loyalty_redemption_value_ugx ?? ''}
+                    onChange={e => setLoyaltyForm(prev => ({ ...prev, loyalty_redemption_value_ugx: e.target.value === '' ? null : Number(e.target.value) }))}
+                    disabled={!canEdit}
+                    className="input w-full"
+                    placeholder="Not configured"
+                  />
+                </div>
               </div>
+              <p className="text-xs text-gray-500 mt-3">
+                Example: enter 1,000 points and UGX 5,000 to make every 1,000 redeemed points worth UGX 5,000 off a sale.
+                Redemption stays disabled until both conversion values are set. Loyalty changes use the sensitive-action confirmation configured in Security settings.
+              </p>
+              {canEdit && (
+                <div className="mt-4">
+                  <button
+                    onClick={saveLoyaltySettings}
+                    disabled={loyaltySaving || isPending('save-loyalty')}
+                    className="btn-primary text-sm disabled:opacity-50"
+                  >
+                    {loyaltySaving || isPending('save-loyalty') ? 'Saving…' : 'Save Loyalty Settings'}
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="card">
