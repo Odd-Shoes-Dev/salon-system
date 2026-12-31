@@ -60,6 +60,7 @@ const NAV_ITEMS: NavItem[] = [
     children: [
       { id: 'bookings',  label: 'Bookings',  href: '/bookings' },
       { id: 'birthdays', label: 'Birthdays', href: '/birthdays' },
+      { id: 'loyalty',   label: 'Loyalty & Rewards', href: '/loyalty' },
     ],
   },
   {

@@ -6,6 +6,7 @@ import Link from 'next/link';
 import { Client, LoyaltyTier } from '@/types';
 import { formatCurrency } from '@/lib/utils';
 import { SalonHeader } from '@/components/SalonBranding';
+import { CLIENT_TABS, PageGroupTabs } from '@/components/PageGroupTabs';
 import { useUser } from '@/contexts/UserContext';
 
 export default function LoyaltyOverviewPage() {
@@ -13,7 +14,8 @@ export default function LoyaltyOverviewPage() {
   const { user } = useUser();
   const [clients, setClients] = useState<Client[]>([]);
   const [tiers, setTiers] = useState<LoyaltyTier[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [summaryLoading, setSummaryLoading] = useState(true);
+  const [clientsLoading, setClientsLoading] = useState(true);
   const [filter, setFilter] = useState<'all' | 'eligible' | 'high-points'>('all');
   const [page, setPage] = useState(1);
   const [pageSize] = useState(20);
@@ -40,7 +42,7 @@ export default function LoyaltyOverviewPage() {
 
   async function loadInitialData() {
     try {
-      setLoading(true);
+      setSummaryLoading(true);
       const tiersRes = await fetch('/api/loyalty/tiers');
 
       if (tiersRes.status === 401) {
@@ -97,13 +99,13 @@ export default function LoyaltyOverviewPage() {
     } catch (error) {
       console.error('Error loading loyalty data:', error);
     } finally {
-      setLoading(false);
+      setSummaryLoading(false);
     }
   }
 
   async function loadClientsPage(currentPage: number, currentFilter: 'all' | 'eligible' | 'high-points') {
     try {
-      setLoading(true);
+      setClientsLoading(true);
 
       const params = new URLSearchParams({
         paginated: 'true',
@@ -143,7 +145,7 @@ export default function LoyaltyOverviewPage() {
     } catch (error) {
       console.error('Error loading loyalty clients:', error);
     } finally {
-      setLoading(false);
+      setClientsLoading(false);
     }
   }
 
@@ -177,42 +179,32 @@ export default function LoyaltyOverviewPage() {
     return Array.from(new Set(pages));
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-        <div className="text-center">
-          <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-brand-primary mx-auto mb-4"></div>
-          <p className="text-gray-900">Loading loyalty data...</p>
-        </div>
-      </div>
-    );
-  }
-
   return (
     <div className="min-h-screen bg-gray-50">
       <SalonHeader title="Loyalty Program" />
+      <PageGroupTabs tabs={CLIENT_TABS} />
 
       <div className="container mx-auto p-4 md:p-6">
         {/* Stats Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 lg:gap-6 mb-8">
           <div className="card border-l-4 border-brand-primary">
             <p className="text-sm text-gray-600 mb-1">Total Members</p>
-            <p className="text-xl sm:text-2xl font-bold text-gray-900">{allCount}</p>
+            <p className="text-xl sm:text-2xl font-bold text-gray-900">{summaryLoading ? '—' : allCount}</p>
           </div>
 
           <div className="card border-l-4 border-green-500">
             <p className="text-sm text-gray-600 mb-1">Eligible for Rewards</p>
-            <p className="text-xl sm:text-2xl font-bold text-gray-900">{eligibleCount}</p>
+            <p className="text-xl sm:text-2xl font-bold text-gray-900">{summaryLoading ? '—' : eligibleCount}</p>
           </div>
 
           <div className="card border-l-4 border-brand-primary">
             <p className="text-sm text-gray-600 mb-1">Total Points</p>
-            <p className="text-xl sm:text-2xl font-bold text-gray-900">{totalPoints.toLocaleString()}</p>
+            <p className="text-xl sm:text-2xl font-bold text-gray-900">{summaryLoading ? '—' : totalPoints.toLocaleString()}</p>
           </div>
 
           <div className="card border-l-4 border-brand-primary">
             <p className="text-sm text-gray-600 mb-1">Avg Points/Client</p>
-            <p className="text-xl sm:text-2xl font-bold text-gray-900">{avgPoints}</p>
+            <p className="text-xl sm:text-2xl font-bold text-gray-900">{summaryLoading ? '—' : avgPoints}</p>
           </div>
         </div>
 
@@ -220,7 +212,9 @@ export default function LoyaltyOverviewPage() {
         <div className="card mb-8">
           <h2 className="text-xl font-bold text-gray-900 mb-4">Loyalty Tiers</h2>
           
-          {tiers.length === 0 ? (
+          {summaryLoading ? (
+            <p className="text-gray-400 text-center py-8">Loading loyalty tiers...</p>
+          ) : tiers.length === 0 ? (
             <p className="text-gray-600 text-center py-8">No loyalty tiers configured</p>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -265,7 +259,7 @@ export default function LoyaltyOverviewPage() {
                     : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
                 }`}
               >
-                All ({allCount})
+                All{!summaryLoading ? ` (${allCount})` : ''}
               </button>
               <button
                 onClick={() => setFilter('eligible')}
@@ -275,7 +269,7 @@ export default function LoyaltyOverviewPage() {
                     : 'bg-gray-100 text-gray-700 hover:bg-gray-200'
                 }`}
               >
-                Eligible ({eligibleCount})
+                Eligible{!summaryLoading ? ` (${eligibleCount})` : ''}
               </button>
               <button
                 onClick={() => setFilter('high-points')}
@@ -290,7 +284,9 @@ export default function LoyaltyOverviewPage() {
             </div>
           </div>
 
-          {clients.length === 0 ? (
+          {clientsLoading ? (
+            <p className="text-gray-400 text-center py-12">Loading loyalty clients...</p>
+          ) : clients.length === 0 ? (
             <p className="text-gray-600 text-center py-8">No clients found</p>
           ) : (
             <div className="space-y-3">
@@ -376,7 +372,7 @@ export default function LoyaltyOverviewPage() {
             </div>
           )}
 
-          {!loading && pagination.total > 0 && (
+          {!clientsLoading && pagination.total > 0 && (
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mt-4 pt-4 border-t border-gray-200">
               <p className="text-sm text-gray-600">
                 Showing {rangeStart}-{rangeEnd} of {pagination.total} clients
