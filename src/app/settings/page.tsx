@@ -79,6 +79,7 @@ interface ReferralSource {
 
 interface BookingSettingsForm {
   is_enabled: boolean;
+  auto_confirm_bookings: boolean;
   min_advance_minutes: number;
   buffer_minutes: number;
   advance_booking_days: number;
@@ -89,6 +90,7 @@ interface BookingSettingsForm {
 
 const BOOKING_DEFAULTS: BookingSettingsForm = {
   is_enabled: false,
+  auto_confirm_bookings: false,
   min_advance_minutes: 60,
   buffer_minutes: 15,
   advance_booking_days: 60,
@@ -478,6 +480,7 @@ export default function SettingsPage() {
         const data = await res.json();
         setBookingForm({
           is_enabled:           data.is_enabled ?? BOOKING_DEFAULTS.is_enabled,
+          auto_confirm_bookings: data.auto_confirm_bookings ?? BOOKING_DEFAULTS.auto_confirm_bookings,
           min_advance_minutes:  data.min_advance_minutes ?? BOOKING_DEFAULTS.min_advance_minutes,
           buffer_minutes:       data.buffer_minutes ?? BOOKING_DEFAULTS.buffer_minutes,
           advance_booking_days: data.advance_booking_days ?? BOOKING_DEFAULTS.advance_booking_days,
@@ -914,6 +917,33 @@ export default function SettingsPage() {
                   <span
                     className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform transition-transform duration-200 ${
                       bookingForm.is_enabled ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            <div className="card">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <h2 className="text-base font-semibold text-gray-900">Automatically confirm online bookings</h2>
+                  <p className="text-sm text-gray-500 mt-0.5">
+                    Confirm website bookings immediately and send the customer a confirmation SMS. When off, bookings wait for staff approval.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setBookingForm(f => ({ ...f, auto_confirm_bookings: !f.auto_confirm_bookings }))}
+                  disabled={!canEdit}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 focus:outline-none disabled:opacity-50 disabled:cursor-not-allowed ${
+                    bookingForm.auto_confirm_bookings ? 'bg-blue-600' : 'bg-gray-200'
+                  }`}
+                  role="switch"
+                  aria-checked={bookingForm.auto_confirm_bookings}
+                  aria-label="Automatically confirm online bookings"
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform transition-transform duration-200 ${
+                      bookingForm.auto_confirm_bookings ? 'translate-x-5' : 'translate-x-0'
                     }`}
                   />
                 </button>
