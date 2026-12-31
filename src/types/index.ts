@@ -214,6 +214,7 @@ export interface BookingSettings {
   id?: string;
   salon_id: string;
   is_enabled: boolean;
+  auto_confirm_bookings: boolean;
   buffer_minutes: number;
   advance_booking_days: number;
   min_advance_minutes: number;

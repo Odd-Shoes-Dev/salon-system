@@ -86,9 +86,16 @@ export async function GET(request: NextRequest) {
       const endStr: string   = st.end_time   ?? fallbackEnd;
 
       const [sh, sm] = startStr.split(':').map(Number);
-      const [eh, em] = endStr.split(':').map(Number);
       const dayStartMin = sh * 60 + sm;
-      const dayEndMin   = eh * 60 + em;
+
+      // A closing time of 00:00 means midnight / end of day (24:00), not the
+      // start of the day — otherwise staff without their own schedule (and
+      // salons set to close at 00:00) get zero slots.
+      const [eh, em] = endStr.split(':').map(Number);
+      const rawEndMin = eh * 60 + em;
+      const dayEndMin = rawEndMin === 0
+        ? 24 * 60
+        : rawEndMin < dayStartMin ? rawEndMin + 24 * 60 : rawEndMin;
 
       // Bookings for this staff on this date
       const staffBookings = (existingBookings as Array<{ staff_id: string; start_time: string; end_time: string }>)

@@ -17,6 +17,7 @@ export async function GET() {
       return NextResponse.json({
         salon_id: user.salon_id,
         is_enabled: false,
+        auto_confirm_bookings: false,
         buffer_minutes: 15,
         advance_booking_days: 60,
         min_advance_minutes: 60,
@@ -46,6 +47,7 @@ export async function PATCH(request: NextRequest) {
     const body = await request.json();
     const {
       is_enabled,
+      auto_confirm_bookings,
       buffer_minutes,
       advance_booking_days,
       min_advance_minutes,
@@ -54,13 +56,18 @@ export async function PATCH(request: NextRequest) {
       working_hours_end,
     } = body;
 
+    if (auto_confirm_bookings !== undefined && typeof auto_confirm_bookings !== 'boolean') {
+      return NextResponse.json({ error: 'auto_confirm_bookings must be a boolean' }, { status: 400 });
+    }
+
     const [settings] = await sql`
       INSERT INTO booking_settings
-        (salon_id, is_enabled, buffer_minutes, advance_booking_days,
+        (salon_id, is_enabled, auto_confirm_bookings, buffer_minutes, advance_booking_days,
          min_advance_minutes, cancellation_hours, working_hours_start, working_hours_end)
       VALUES
         (${user.salon_id},
          ${is_enabled ?? true},
+         ${auto_confirm_bookings ?? false},
          ${buffer_minutes ?? 15},
          ${advance_booking_days ?? 60},
          ${min_advance_minutes ?? 60},
@@ -69,6 +76,7 @@ export async function PATCH(request: NextRequest) {
          ${working_hours_end ?? '23:00'})
       ON CONFLICT (salon_id) DO UPDATE SET
         is_enabled           = COALESCE(${is_enabled ?? null}::boolean,         booking_settings.is_enabled),
+        auto_confirm_bookings = COALESCE(${auto_confirm_bookings ?? null}::boolean, booking_settings.auto_confirm_bookings),
         buffer_minutes       = COALESCE(${buffer_minutes ?? null}::integer,      booking_settings.buffer_minutes),
         advance_booking_days = COALESCE(${advance_booking_days ?? null}::integer, booking_settings.advance_booking_days),
         min_advance_minutes  = COALESCE(${min_advance_minutes ?? null}::integer,  booking_settings.min_advance_minutes),
