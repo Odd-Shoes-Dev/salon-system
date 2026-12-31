@@ -15,7 +15,9 @@ export interface Salon {
   theme_primary_color: string; // Hex color
   theme_secondary_color: string; // Hex color
   loyalty_points_per_ugx: number; // Points earned per 1000 UGX spent
-  loyalty_threshold: number; // Points needed for free service
+  loyalty_threshold: number; // Minimum points required to redeem
+  loyalty_redemption_points?: number | null;
+  loyalty_redemption_value_ugx?: number | null;
   require_confirm_sensitive?: boolean;
   require_confirm_general?: boolean;
   is_active: boolean;
@@ -85,6 +87,7 @@ export interface Visit {
   payment_status: 'pending' | 'completed' | 'failed';
   transaction_id?: string;
   points_earned: number;
+  points_discount?: number;
   points_redeemed: number;
   whatsapp_sent: boolean;
   notes?: string;

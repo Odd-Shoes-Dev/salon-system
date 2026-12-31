@@ -15,6 +15,8 @@ export interface ReceiptData {
   paymentMethod?: string;
   pointsEarned: number;
   totalPoints: number;
+  pointsRedeemed?: number;
+  pointsDiscount?: number;
   pointsToNextReward?: number;
 }
 
@@ -25,7 +27,10 @@ export interface WhatsAppCredentials {
 
 export function generateReceiptMessage(data: ReceiptData): string {
   const method = data.paymentMethod || 'Cash';
-  return `Hello ${data.clientName}. Thank you for visiting ${data.salonName}. Your ${method} payment of UGX ${data.total.toLocaleString()} has been received with receipt ${data.receiptNumber || 'N/A'}. You have also earned ${data.pointsEarned} points redeemable on your next visit.\n\nThank you and see you again soon!`;
+  const redemption = data.pointsRedeemed
+    ? ` You redeemed ${data.pointsRedeemed} points for UGX ${(data.pointsDiscount || 0).toLocaleString()}.`
+    : '';
+  return `Hello ${data.clientName}. Thank you for visiting ${data.salonName}. Your ${method} payment of UGX ${data.total.toLocaleString()} has been received with receipt ${data.receiptNumber || 'N/A'}.${redemption} You have earned ${data.pointsEarned} loyalty points.\n\nThank you and see you again soon!`;
 }
 
 export async function sendWhatsAppMessage(

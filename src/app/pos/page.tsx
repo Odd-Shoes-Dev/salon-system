@@ -87,6 +87,17 @@ export default function POSPage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [clients, setClients] = useState<Client[]>([]);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+  const [pointsToRedeem, setPointsToRedeem] = useState('');
+  const [redemptionExpanded, setRedemptionExpanded] = useState(false);
+  const [existingPointsRedeemed, setExistingPointsRedeemed] = useState(0);
+  const [existingPointsDiscount, setExistingPointsDiscount] = useState(0);
+  const [existingPointsEarned, setExistingPointsEarned] = useState(0);
+  const [existingCouponAmount, setExistingCouponAmount] = useState(0);
+  const [redemptionConfig, setRedemptionConfig] = useState<{
+    points: number | null;
+    valueUgx: number | null;
+    minimumPoints: number;
+  }>({ points: null, valueUgx: null, minimumPoints: 1000 });
   const [services, setServices] = useState<Service[]>([]);
   const [categories, setCategories] = useState<{ id: string; name: string; color: string }[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<string>('all');
@@ -160,6 +171,28 @@ export default function POSPage() {
     Promise.all([loadServices(), loadCategories(), loadWorkers(), loadAddons(), loadAccounts()]);
   }, []);
 
+  useEffect(() => {
+    let active = true;
+    fetch('/api/settings')
+      .then(async res => {
+        if (!res.ok) throw new Error('Failed to load loyalty redemption settings');
+        return res.json();
+      })
+      .then(data => {
+        if (!active) return;
+        setRedemptionConfig({
+          points: data.loyalty_redemption_points ?? null,
+          valueUgx: data.loyalty_redemption_value_ugx ?? null,
+          minimumPoints: Number(data.loyalty_threshold) || 1000,
+        });
+      })
+      .catch(error => {
+        console.error('Loyalty redemption settings load error:', error);
+        if (active) toast.error('Could not load loyalty settings; point redemption is unavailable');
+      });
+    return () => { active = false; };
+  }, []);
+
   // Load visit data when in edit mode
   useEffect(() => {
     if (!editVisitId || editLoaded || services.length === 0 || availableAddons === undefined) return;
@@ -181,8 +214,19 @@ export default function POSPage() {
 
         // Set client
         if (visit.client) {
-          setSelectedClient({ id: visit.client.id, name: visit.client.name, phone: visit.client.phone, loyalty_points: 0 });
+          setSelectedClient({
+            id: visit.client.id,
+            name: visit.client.name,
+            phone: visit.client.phone,
+            loyalty_points: Number(visit.client.loyalty_points || 0),
+          });
         }
+        setExistingPointsRedeemed(Number(visit.points_redeemed || 0));
+        setExistingPointsDiscount(Number(visit.points_discount || 0));
+        setExistingPointsEarned(Number(visit.points_earned || 0));
+        setExistingCouponAmount(Number(visit.coupon_amount || 0));
+        setPointsToRedeem(Number(visit.points_redeemed || 0) > 0 ? String(visit.points_redeemed) : '');
+        setRedemptionExpanded(Number(visit.points_redeemed || 0) > 0);
 
         // Set cart from services
         const cartItems: CartItem[] = (data.services || []).map((vs: any) => {
@@ -233,6 +277,33 @@ export default function POSPage() {
         setWorkersList(data || []);
       }
     } catch {}
+  };
+
+  const calculateAmountBeforePoints = () => {
+    const subtotal = Math.max(0, calculateTotal() + calculateAddonsTotal() - (Number(checkoutDiscount) || 0));
+    const couponAmount = appliedCoupon
+      ? computeCouponAmount(appliedCoupon, subtotal)
+      : isEditMode ? Math.min(existingCouponAmount, subtotal) : 0;
+    return Math.max(0, subtotal - couponAmount);
+  };
+
+  const calculatePointsDiscount = (points = Number(pointsToRedeem) || 0) => {
+    if (!redemptionConfig.points || !redemptionConfig.valueUgx) {
+      return isEditMode && points === existingPointsRedeemed ? existingPointsDiscount : 0;
+    }
+    return Math.floor((points * redemptionConfig.valueUgx) / redemptionConfig.points);
+  };
+
+  const availablePointsForSale = () =>
+    Math.max(0, Number(selectedClient?.loyalty_points || 0) -
+      (isEditMode ? existingPointsEarned : 0) + (isEditMode ? existingPointsRedeemed : 0));
+
+  const maxRedeemablePoints = () => {
+    if (!redemptionConfig.points || !redemptionConfig.valueUgx) return 0;
+    return Math.min(
+      availablePointsForSale(),
+      Math.floor((calculateAmountBeforePoints() * redemptionConfig.points) / redemptionConfig.valueUgx),
+    );
   };
 
   const loadAccounts = async () => {
@@ -303,6 +374,12 @@ export default function POSPage() {
 
   const selectClient = (client: Client) => {
     setSelectedClient(client);
+    setPointsToRedeem('');
+    setExistingPointsRedeemed(0);
+    setExistingPointsDiscount(0);
+    setExistingPointsEarned(0);
+    setExistingCouponAmount(0);
+    setRedemptionExpanded(false);
     setSearchQuery('');
     setClients([]);
     setClientSearching(false);
@@ -396,9 +473,14 @@ export default function POSPage() {
     const discAmt = Math.max(0, Number(checkoutDiscount) || 0);
     const afterDiscount = Math.max(0, grandTotal - discAmt);
     const couponAmt = computeCouponAmount(appliedCoupon, afterDiscount);
-    const due = Math.max(0, afterDiscount - couponAmt);
+    const afterCoupon = Math.max(0, afterDiscount - couponAmt);
+    const redeemed = Math.max(0, Number(pointsToRedeem) || 0);
+    const pointsDiscount = redemptionConfig.points && redemptionConfig.valueUgx
+      ? Math.floor((redeemed * redemptionConfig.valueUgx) / redemptionConfig.points)
+      : 0;
+    const due = Math.max(0, afterCoupon - pointsDiscount);
     setAmountPaid(due > 0 ? String(due) : '');
-  }, [cart, cartAddons, checkoutDiscount, appliedCoupon, isEditMode]);
+  }, [cart, cartAddons, checkoutDiscount, appliedCoupon, pointsToRedeem, redemptionConfig, isEditMode]);
 
   const loadAddons = async () => {
     try {
@@ -463,6 +545,9 @@ export default function POSPage() {
         services: [],
         total: result.total_amount,
         checkoutDiscount: result.checkout_discount > 0 ? result.checkout_discount : undefined,
+        couponDiscount: result.coupon_amount > 0 ? result.coupon_amount : undefined,
+        pointsRedeemed: result.points_redeemed || 0,
+        pointsDiscount: result.points_discount > 0 ? result.points_discount : undefined,
         amountPaid: result.amount_paid,
         balanceDue: result.balance_due,
         pointsEarned: 0,
@@ -615,7 +700,7 @@ export default function POSPage() {
   };
 
   const calculatePoints = () => {
-    if (!salon || appliedCoupon) return 0;
+    if (!salon || appliedCoupon || (isEditMode && existingCouponAmount > 0) || Number(pointsToRedeem) > 0) return 0;
     if (Math.max(0, Number(checkoutDiscount) || 0) > 0) return 0;
     if (cart.some(item => item.customPrice !== undefined && item.customPrice < item.service.price)) return 0;
     return cart.reduce((sum, item) => {
@@ -640,6 +725,30 @@ export default function POSPage() {
       return;
     }
 
+    const redeemPoints = Math.max(0, Math.floor(Number(pointsToRedeem) || 0));
+    const pointsDiscount = calculatePointsDiscount(redeemPoints);
+    const preservingExistingRedemption = isEditMode && redeemPoints === existingPointsRedeemed;
+    if (redeemPoints > 0 && (!redemptionConfig.points || !redemptionConfig.valueUgx) && !preservingExistingRedemption) {
+      toast.error('Point redemption has not been configured for this salon');
+      return;
+    }
+    if (redeemPoints > availablePointsForSale()) {
+      toast.error(`Not enough points. Available: ${availablePointsForSale().toLocaleString()}`);
+      return;
+    }
+    if (redeemPoints > 0 && !preservingExistingRedemption && redeemPoints < redemptionConfig.minimumPoints) {
+      toast.error(`At least ${redemptionConfig.minimumPoints.toLocaleString()} points are required to redeem`);
+      return;
+    }
+    if (redeemPoints > 0 && pointsDiscount <= 0) {
+      toast.error('Those points do not convert to a UGX discount; redeem more points');
+      return;
+    }
+    if (pointsDiscount > calculateAmountBeforePoints()) {
+      toast.error('Points cannot discount more than the remaining sale balance');
+      return;
+    }
+
     if (isEditMode) {
       let proceed = false;
       await guardAction('sensitive', async () => { proceed = true; });
@@ -655,8 +764,10 @@ export default function POSPage() {
     // Payment breakdown values
     const discountAmt = Math.max(0, Number(checkoutDiscount) || 0);
     const subtotalAfterDiscount = Math.max(0, totalAmount - discountAmt);
-    const couponAmt = computeCouponAmount(appliedCoupon, subtotalAfterDiscount);
-    const amountDue = Math.max(0, subtotalAfterDiscount - couponAmt);
+    const couponAmt = appliedCoupon
+      ? computeCouponAmount(appliedCoupon, subtotalAfterDiscount)
+      : isEditMode ? Math.min(existingCouponAmount, subtotalAfterDiscount) : 0;
+    const amountDue = Math.max(0, subtotalAfterDiscount - couponAmt - pointsDiscount);
     const paidAmt = Math.max(0, Number(amountPaid) || 0);
     const balanceDueAmt = Math.max(0, amountDue - paidAmt);
 
@@ -709,6 +820,7 @@ export default function POSPage() {
           checkout_discount: discountAmt > 0 ? discountAmt : undefined,
           amount_paid: paidAmt,
           coupon_code: appliedCoupon?.code,
+          points_redeemed: redeemPoints,
         }),
       });
 
@@ -749,8 +861,11 @@ export default function POSPage() {
         totalDiscount: totalDiscount > 0 ? totalDiscount : undefined,
         checkoutDiscount: discountAmt > 0 ? discountAmt : undefined,
         couponDiscount: appliedCoupon ? computeCouponAmount(appliedCoupon, Math.max(0, totalAmount - discountAmt)) : undefined,
+        pointsRedeemed: Number(result.points_redeemed || 0),
+        pointsDiscount: Number(result.points_discount || 0),
+        pointsBalance: Number(result.points_balance ?? selectedClient.loyalty_points - redeemPoints + pointsEarned),
         // Include amountPaid whenever there's a discount/coupon so the receipt can show "Paid in Full"
-        amountPaid: (paidAmt > 0 && (paidAmt !== amountDue || discountAmt > 0 || couponAmt > 0)) ? paidAmt : undefined,
+        amountPaid: (paidAmt > 0 && (paidAmt !== amountDue || discountAmt > 0 || couponAmt > 0 || pointsDiscount > 0)) ? paidAmt : undefined,
         balanceDue: balanceDueAmt > 0 ? balanceDueAmt : undefined,
         pointsEarned,
         paymentMethod,
@@ -766,7 +881,7 @@ export default function POSPage() {
       if (selectedClient) {
         setSelectedClient({
           ...selectedClient,
-          loyalty_points: selectedClient.loyalty_points + pointsEarned,
+          loyalty_points: Number(result.points_balance ?? selectedClient.loyalty_points - redeemPoints + pointsEarned),
         });
       }
 
@@ -777,6 +892,12 @@ export default function POSPage() {
       setSelectedWorkers([]);
       setWorkerSearch('');
       setCheckoutDiscount('');
+      setPointsToRedeem('');
+      setExistingPointsRedeemed(0);
+      setExistingPointsDiscount(0);
+      setExistingPointsEarned(0);
+      setExistingCouponAmount(0);
+      setRedemptionExpanded(false);
       setAmountPaid('');
       setAppliedCoupon(null);
       setCouponCode('');
@@ -817,8 +938,13 @@ export default function POSPage() {
   const posGrandTotal = calculateTotal() + calculateAddonsTotal();
   const posDiscAmt    = Math.max(0, Number(checkoutDiscount) || 0);
   const posSubtotal   = Math.max(0, posGrandTotal - posDiscAmt);
-  const posCouponAmt  = computeCouponAmount(appliedCoupon, posSubtotal);
-  const posAmountDue  = Math.max(0, posSubtotal - posCouponAmt);
+  const posCouponAmt  = appliedCoupon
+    ? computeCouponAmount(appliedCoupon, posSubtotal)
+    : isEditMode ? Math.min(existingCouponAmount, posSubtotal) : 0;
+  const posAmountBeforePoints = Math.max(0, posSubtotal - posCouponAmt);
+  const posPointsRedeemed = Math.max(0, Number(pointsToRedeem) || 0);
+  const posPointsDiscount = calculatePointsDiscount(posPointsRedeemed);
+  const posAmountDue  = Math.max(0, posAmountBeforePoints - posPointsDiscount);
 
   const isInflatedSale = isEditMode && amountPaid !== '' && Number(amountPaid) > (posGrandTotal - posDiscAmt - posCouponAmt);
 
@@ -923,7 +1049,15 @@ export default function POSPage() {
                     </div>
                   </div>
                   <button
-                    onClick={() => setSelectedClient(null)}
+                    onClick={() => {
+                      setSelectedClient(null);
+                      setPointsToRedeem('');
+                      setExistingPointsRedeemed(0);
+                      setExistingPointsDiscount(0);
+                      setExistingPointsEarned(0);
+                      setExistingCouponAmount(0);
+                      setRedemptionExpanded(false);
+                    }}
                     className="mt-2 text-sm text-gray-600 hover:text-gray-900"
                   >
                     Change Client
@@ -1415,7 +1549,11 @@ export default function POSPage() {
                 {/* Coupon Code */}
                 <div>
                   <label className="block text-xs font-medium text-gray-600 mb-1">Coupon Code</label>
-                  {appliedCoupon ? (
+                  {isEditMode && existingCouponAmount > 0 && !appliedCoupon ? (
+                    <p className="rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-xs text-purple-700">
+                      Existing coupon discount: {formatCurrency(existingCouponAmount)}
+                    </p>
+                  ) : appliedCoupon ? (
                     <div className="flex items-center justify-between bg-green-50 border border-green-200 rounded-lg px-3 py-2">
                       <div>
                         <p className="text-sm font-mono font-semibold text-green-800 tracking-wider">{appliedCoupon.code}</p>
@@ -1445,6 +1583,113 @@ export default function POSPage() {
                   )}
                 </div>
 
+                {/* Loyalty points redemption */}
+                <div className="rounded-lg border border-amber-200 bg-amber-50">
+                  <button
+                    type="button"
+                    aria-expanded={redemptionExpanded}
+                    aria-controls="pos-loyalty-redemption"
+                    onClick={() => setRedemptionExpanded(open => !open)}
+                    className="flex w-full items-center justify-between gap-3 p-3 text-left"
+                  >
+                    <span className="text-xs font-semibold text-gray-700">Redeem loyalty points</span>
+                    <span className="ml-auto text-xs text-gray-600">
+                      {Number(pointsToRedeem) > 0
+                        ? `${posPointsRedeemed.toLocaleString()} points · ${formatCurrency(posPointsDiscount)} off`
+                        : selectedClient
+                          ? `${availablePointsForSale().toLocaleString()} available`
+                          : 'Select a client'}
+                    </span>
+                    <svg
+                      className={`h-4 w-4 shrink-0 text-gray-500 transition-transform ${redemptionExpanded ? 'rotate-180' : ''}`}
+                      viewBox="0 0 20 20"
+                      fill="none"
+                      aria-hidden="true"
+                    >
+                      <path d="m5 7.5 5 5 5-5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                    </svg>
+                  </button>
+                  {redemptionExpanded && (
+                    <div id="pos-loyalty-redemption" className="space-y-2 px-3 pb-3">
+                      {redemptionConfig.points && redemptionConfig.valueUgx ? (
+                        <>
+                          <div className="flex gap-2">
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              pattern="[0-9]*"
+                              value={pointsToRedeem}
+                              onChange={e => setPointsToRedeem(e.target.value.replace(/[^0-9]/g, ''))}
+                              disabled={!selectedClient || availablePointsForSale() === 0}
+                              placeholder="Points to redeem"
+                              className="min-w-0 flex-1 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm disabled:bg-gray-100"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPointsToRedeem(String(maxRedeemablePoints()));
+                                setRedemptionExpanded(true);
+                              }}
+                              disabled={!selectedClient || maxRedeemablePoints() < redemptionConfig.minimumPoints}
+                              className="rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs font-medium text-amber-800 disabled:opacity-50"
+                            >
+                              Max
+                            </button>
+                          </div>
+                          <p className="text-xs text-gray-600">
+                            {redemptionConfig.points.toLocaleString()} points = {formatCurrency(redemptionConfig.valueUgx)}
+                            {' · '}Minimum {redemptionConfig.minimumPoints.toLocaleString()} points
+                          </p>
+                          {Number(pointsToRedeem) > 0 && (
+                            <div className="space-y-1 text-xs">
+                              {Number(pointsToRedeem) < redemptionConfig.minimumPoints ? (
+                                <p className="text-red-600">At least {redemptionConfig.minimumPoints.toLocaleString()} points are required.</p>
+                              ) : Number(pointsToRedeem) > availablePointsForSale() ? (
+                                <p className="text-red-600">Not enough points available.</p>
+                              ) : posPointsDiscount > posAmountBeforePoints ? (
+                                <p className="text-red-600">Points discount exceeds the remaining sale balance.</p>
+                              ) : (
+                                <>
+                                  <p className="flex justify-between text-green-700">
+                                    <span>Points discount</span><span>−{formatCurrency(posPointsDiscount)}</span>
+                                  </p>
+                                  <p className="flex justify-between text-gray-600">
+                                    <span>Points remaining</span>
+                                    <span>{(availablePointsForSale() - posPointsRedeemed).toLocaleString()}</span>
+                                  </p>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      ) : existingPointsRedeemed > 0 ? (
+                        <p className="text-xs text-amber-800">
+                          {Number(pointsToRedeem) === existingPointsRedeemed ? (
+                            <>
+                              Existing redemption of {existingPointsRedeemed.toLocaleString()} points
+                              {' '}({formatCurrency(existingPointsDiscount)}) will be preserved. Configure a conversion in Settings to change it.
+                              <button
+                                type="button"
+                                onClick={() => setPointsToRedeem('')}
+                                className="ml-2 font-medium text-blue-700 underline"
+                              >
+                                Remove redemption
+                              </button>
+                            </>
+                          ) : (
+                            'Existing redemption will be removed when this sale is saved.'
+                          )}
+                        </p>
+                      ) : (
+                        <p className="text-xs text-gray-600">
+                          Point redemption is not configured.{' '}
+                          <Link href="/settings" className="font-medium text-blue-700 underline">Set a conversion in Settings</Link>.
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 {/* Amount Paid */}
                 <div>
                   <label className="block text-xs font-medium text-gray-600 mb-1">Amount Paid</label>
@@ -1456,7 +1701,7 @@ export default function POSPage() {
                       pattern="[0-9]*"
                       value={amountPaid}
                       onChange={e => setAmountPaid(e.target.value.replace(/[^0-9]/g, ''))}
-                      placeholder={formatCurrency(Math.max(0, (calculateTotal() + calculateAddonsTotal()) - (Number(checkoutDiscount) || 0))).replace('UGX', '').trim()}
+                      placeholder={formatCurrency(posAmountDue).replace('UGX', '').trim()}
                       className="w-full pl-11 pr-3 py-2 text-sm border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                     />
                   </div>
@@ -1468,15 +1713,15 @@ export default function POSPage() {
                   const grandTotal = calculateTotal() + calculateAddonsTotal();
                   const disc = Math.max(0, Number(checkoutDiscount) || 0);
                   const subtotalAfterDiscount = Math.max(0, grandTotal - disc);
-                  const couponAmt = computeCouponAmount(appliedCoupon, subtotalAfterDiscount);
-                  const due = Math.max(0, subtotalAfterDiscount - couponAmt);
+                  const couponAmt = posCouponAmt;
+                  const due = Math.max(0, subtotalAfterDiscount - couponAmt - posPointsDiscount);
                   const paid = Math.max(0, Number(amountPaid) || 0);
                   const bal = Math.max(0, due - paid);
                   const isOverpaid = paid > due;
-                  if (disc === 0 && couponAmt === 0 && bal === 0 && !isOverpaid) return null;
+                  if (disc === 0 && couponAmt === 0 && posPointsDiscount === 0 && bal === 0 && !isOverpaid) return null;
                   return (
                     <div className="rounded-lg border border-gray-200 bg-gray-50 p-3 space-y-1.5 text-sm">
-                      {!isOverpaid && (disc > 0 || couponAmt > 0) && (
+                      {!isOverpaid && (disc > 0 || couponAmt > 0 || posPointsDiscount > 0) && (
                         <>
                           <div className="flex justify-between text-gray-500">
                             <span>Subtotal</span><span>{formatCurrency(grandTotal)}</span>
@@ -1489,6 +1734,11 @@ export default function POSPage() {
                           {couponAmt > 0 && (
                             <div className="flex justify-between text-purple-600">
                               <span>Coupon</span><span>−{formatCurrency(couponAmt)}</span>
+                            </div>
+                          )}
+                          {posPointsDiscount > 0 && (
+                            <div className="flex justify-between text-amber-700">
+                              <span>Points redeemed</span><span>−{formatCurrency(posPointsDiscount)}</span>
                             </div>
                           )}
                           <div className="flex justify-between font-semibold border-t border-gray-200 pt-1.5">
@@ -1814,6 +2064,12 @@ export default function POSPage() {
           onClose={() => setShowNewClientModal(false)}
           onClientCreated={(client) => {
             setSelectedClient(client);
+            setPointsToRedeem('');
+            setExistingPointsRedeemed(0);
+            setExistingPointsDiscount(0);
+            setExistingPointsEarned(0);
+            setExistingCouponAmount(0);
+            setRedemptionExpanded(false);
             setShowNewClientModal(false);
             toast.success('Client created successfully');
           }}

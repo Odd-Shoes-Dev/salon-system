@@ -8,6 +8,8 @@ export interface SmsTemplateVariables {
   total: string;
   pointsEarned: string;
   totalPoints: string;
+  pointsRedeemed?: string;
+  pointsDiscount?: string;
   receiptNumber: string;
   paymentMethod: string;
 }
@@ -48,12 +50,14 @@ export function renderSmsTemplate(template: string, vars: SmsTemplateVariables):
     .replaceAll('{total}', vars.total)
     .replaceAll('{pointsEarned}', vars.pointsEarned)
     .replaceAll('{totalPoints}', vars.totalPoints)
+    .replaceAll('{pointsRedeemed}', vars.pointsRedeemed || '0')
+    .replaceAll('{pointsDiscount}', vars.pointsDiscount || '0')
     .replaceAll('{receiptNumber}', vars.receiptNumber)
     .replaceAll('{paymentMethod}', vars.paymentMethod);
 }
 
 export function getDefaultReceiptSmsTemplate(): string {
   return (
-    'Hi {clientName}, thank you for visiting {salonName}! Services: {services}. Total: UGX {total} ({paymentMethod}), receipt {receiptNumber}. Points: {pointsEarned}. See you soon!'
+    'Hi {clientName}, thank you for visiting {salonName}! Services: {services}. Total: UGX {total} ({paymentMethod}), receipt {receiptNumber}. Points earned: {pointsEarned}; redeemed: {pointsRedeemed} (UGX {pointsDiscount}). Balance: {totalPoints}. See you soon!'
   );
 }

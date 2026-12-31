@@ -18,11 +18,13 @@ interface Visit {
   receipt_number: string;
   total_amount: number;
   checkout_discount?: number;
+  points_discount?: number;
   coupon_amount?: number;
   amount_paid?: number;
   balance_due?: number;
   payment_method: string;
   points_earned: number;
+  points_redeemed?: number;
   created_at: string;
   edited_at?: string | null;
   client: { name: string; phone: string };
@@ -294,8 +296,9 @@ export default function SalesPage() {
     }));
     const totalDiscount = services.reduce((sum, s) => sum + (s.discountAmount || 0), 0);
     const checkoutDiscount = Number(visit.checkout_discount || 0);
+    const pointsDiscount = Number(visit.points_discount || 0);
     const couponDiscount = Number(visit.coupon_amount || 0);
-    const amountDue = Number(visit.total_amount || 0) - checkoutDiscount - couponDiscount;
+    const amountDue = Number(visit.total_amount || 0) - checkoutDiscount - pointsDiscount - couponDiscount;
 
     setSelectedTransaction({
       receiptNumber: visit.receipt_number,
@@ -311,6 +314,8 @@ export default function SalesPage() {
       totalDiscount: totalDiscount > 0 ? totalDiscount : undefined,
       checkoutDiscount: checkoutDiscount > 0 ? checkoutDiscount : undefined,
       couponDiscount: couponDiscount > 0 ? couponDiscount : undefined,
+      pointsRedeemed: Number(visit.points_redeemed || 0),
+      pointsDiscount: pointsDiscount > 0 ? pointsDiscount : undefined,
       amountPaid: visit.amount_paid !== undefined && Number(visit.amount_paid) !== amountDue
         ? Number(visit.amount_paid)
         : undefined,
